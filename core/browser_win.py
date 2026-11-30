@@ -743,6 +743,17 @@ class PageShim:
         return self.b.read_image_bytes(url, timeout=timeout)
 
 
+def _show_form_without_activation(form):
+    """以 SW_SHOWNA 显示宿主，避免后台授权抢走前台输入焦点。"""
+    import ctypes
+    from ctypes import wintypes
+    show_window = ctypes.windll.user32.ShowWindow
+    show_window.argtypes = [wintypes.HWND, ctypes.c_int]
+    show_window.restype = wintypes.BOOL
+    # ShowWindow 的返回值表示此前是否可见，不能作为本次成功与否的判断。
+    show_window(form.Handle.ToInt64(), 8)  # SW_SHOWNA
+
+
 class NativeBrowser:
     """主窗口内嵌的 WebView2 浏览器面板"""
 
@@ -766,7 +777,7 @@ class NativeBrowser:
         self._overlay_payload = None
         self._input_lock = threading.Lock()
 
-    def call_devtools(self, method, params, timeout=5):
+    def call_devtools(self, method, params, timeout=5, cancel=None):
         """从 worker 有界调用 WebView2 CDP，不在 UI 线程等待异步结果。"""
         from System import Action, String
         from System.Threading.Tasks import Task
@@ -786,6 +797,10 @@ class NativeBrowser:
             if time.monotonic() >= deadline:
                 done.set()
                 return
+            if cancel and cancel():
+                result['cancelled'] = True
+                done.set()
+                return
             try:
                 self._core.CallDevToolsProtocolMethodAsync(
                     method, json.dumps(params)).ContinueWith(
@@ -795,8 +810,15 @@ class NativeBrowser:
                 done.set()
 
         self.form.BeginInvoke(Action(submit))
-        if not done.wait(max(0, deadline - time.monotonic())):
-            raise TimeoutError(f'WebView2 {method} 超时 ({timeout}s)')
+        while not done.is_set():
+            if cancel and cancel():
+                raise InterruptedError(f'WebView2 {method} 已取消')
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError(f'WebView2 {method} 超时 ({timeout}s)')
+            done.wait(min(0.05, remaining) if cancel else remaining)
+        if result.get('cancelled'):
+            raise InterruptedError(f'WebView2 {method} 已取消')
         if 'error' in result:
             raise RuntimeError(f'WebView2 {method} 调用失败') from result['error']
         if 'value' not in result:
@@ -856,6 +878,10 @@ class NativeBrowser:
 
         try:
             checkpoint()
+            self._ensure_page_visible(
+                timeout=max(0.05, min(2, deadline - time.monotonic())),
+                cancel=cancel)
+            checkpoint()
             current = read_slider(self.page)
             if not same_challenge(snapshot, current) or current['pieceLeft'] > 2:
                 raise RuntimeError('滑块题目或位置已变化，未提交拖动')
@@ -864,8 +890,10 @@ class NativeBrowser:
             if offset >= current['width'] - current['pieceWidth']:
                 raise ValueError('滑块目标超出图像范围')
             self.log('[slider] 拖动任务已领取，开始 WebView2 输入，超时=8s')
+            checkpoint()
             mouse('mouseMoved', start_x, start_y, 0)
             time.sleep(0.1)
+            checkpoint()
             pressed = True
             mouse('mousePressed', start_x, start_y)
             for step in range(1, 25):
@@ -921,6 +949,48 @@ class NativeBrowser:
                 holder['e'] = e
             return None
         self.form.Invoke(Func[Object](wrapped))
+        if 'e' in holder:
+            raise holder['e']
+        return holder.get('v')
+
+    def _ui_bounded(self, fn, timeout, cancel=None):
+        """有界执行关键 UI 操作；超时后丢弃尚未开始的委托。"""
+        from System import Action
+        holder = {}
+        done = threading.Event()
+        abandoned = threading.Event()
+        deadline = time.monotonic() + max(0, timeout)
+
+        def wrapped():
+            if abandoned.is_set():
+                return
+            try:
+                if cancel and cancel():
+                    raise InterruptedError('浏览器 UI 操作已取消')
+                holder['v'] = fn()
+            except Exception as exc:
+                holder['e'] = exc
+            finally:
+                done.set()
+
+        try:
+            self.form.BeginInvoke(Action(wrapped))
+        except Exception:
+            abandoned.set()
+            raise
+        while not done.is_set():
+            try:
+                if cancel and cancel():
+                    abandoned.set()
+                    raise InterruptedError('浏览器 UI 操作已取消')
+            except Exception:
+                abandoned.set()
+                raise
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                abandoned.set()
+                raise TimeoutError(f'浏览器 UI 操作超时 ({timeout}s)')
+            done.wait(min(0.05, remaining))
         if 'e' in holder:
             raise holder['e']
         return holder.get('v')
@@ -1053,7 +1123,86 @@ class NativeBrowser:
         self.alive = True
         self.log('[browser] 内嵌浏览器面板已创建 (主窗口内)')
         self.goto(url)
+        try:
+            self._ensure_page_visible()
+        except Exception as exc:
+            self.log(f'[browser] 冷隐藏页面初始化失败: {type(exc).__name__}')
+            self.destroy()
+            raise
         return self.page
+
+    def _read_page_visibility(self, timeout, cancel=None):
+        """通过有界 CDP 查询页面状态，查询失败与 hidden 不得混用。"""
+        response = self.call_devtools('Runtime.evaluate', {
+            'expression': 'document.visibilityState',
+            'returnByValue': True,
+        }, timeout=timeout, cancel=cancel)
+        if not isinstance(response, dict):
+            raise RuntimeError('页面可见性查询返回格式无效')
+        if response.get('exceptionDetails'):
+            raise RuntimeError('页面可见性查询执行失败')
+        state = response.get('result', {}).get('value')
+        if state not in ('visible', 'hidden'):
+            raise RuntimeError('页面可见性查询未返回有效状态')
+        return state
+
+    def _ensure_page_visible(self, timeout=2, cancel=None):
+        deadline = time.monotonic() + max(0.05, timeout)
+
+        def checkpoint():
+            if cancel and cancel():
+                raise InterruptedError('页面可见性恢复已取消')
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError('页面可见性恢复超时')
+            return remaining
+
+        checkpoint()
+        if self._read_page_visibility(checkpoint(), cancel=cancel) == 'visible':
+            return
+
+        def wake():
+            if self.form.Visible:
+                raise RuntimeError('主窗口已显示但内嵌页面仍为 hidden')
+            self.log('[browser] 主窗口尚未显示，开始以不激活方式初始化内嵌页面可见性')
+            opacity = self.form.Opacity
+            error = None
+
+            def cleanup_failed(action, exc):
+                nonlocal error
+                if error is None:
+                    error = exc
+                    return
+                error.add_note(f'{action}: {type(exc).__name__}')
+                try:
+                    self.log(f'[browser] {action}失败: {type(exc).__name__}')
+                except Exception:
+                    # 日志故障不得掩盖首个异常或中断其余清理。
+                    pass
+
+            try:
+                # 冷隐藏宿主需要透明显示一次；所有清理都要执行，并保留首个异常。
+                self.form.Opacity = 0
+                _show_form_without_activation(self.form)
+            except Exception as exc:
+                error = exc
+            try:
+                self.form.Hide()
+            except Exception as exc:
+                cleanup_failed('可见性恢复后隐藏窗口', exc)
+            try:
+                self.form.Opacity = opacity
+            except Exception as exc:
+                cleanup_failed('可见性恢复后还原透明度', exc)
+            if error is not None:
+                raise error
+
+        self._ui_bounded(wake, timeout=checkpoint(), cancel=cancel)
+        while True:
+            if self._read_page_visibility(checkpoint(), cancel=cancel) == 'visible':
+                self.log('[browser] 内嵌页面已确认可见，主窗口保持隐藏')
+                return
+            time.sleep(min(0.05, checkpoint()))
 
     def _create_ctrl(self):
         import System.Windows.Forms as WinForms
@@ -1315,7 +1464,7 @@ class NativeBrowser:
                 except Exception:
                     pass
                 return None
-            self._ui(restore)
-        except Exception:
-            pass
+            self._ui_bounded(restore, timeout=2)
+        except Exception as exc:
+            self.log(f'[browser] 销毁内嵌页面清理失败: {type(exc).__name__}')
         self.alive = False
