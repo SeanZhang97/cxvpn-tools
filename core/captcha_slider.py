@@ -219,7 +219,7 @@ def wait_result(page, sms_sent, popup_visible, timeout, cancel):
             return 'cancelled'
         if sms_sent(page):
             return 'pass'
-        if is_icon(page):
+        if is_icon(page) or (popup_visible(page) and not is_slider(page)):
             return 'icon'
         if not popup_visible(page):
             # SDK 先收起验证框，成功回调/短信请求可能稍晚完成。
@@ -249,8 +249,8 @@ def handle_slider(page, cfg, log, *, sms_sent, popup_visible,
                 break
             if not popup_visible(page):
                 return bool(sms_sent(page))
-            if is_icon(page):
-                log('[slider] 站点已切换为图标点选，移交既有验证流程')
+            if is_icon(page) or not is_slider(page):
+                log('[slider] 当前弹窗已无滑块，重新判断题型')
                 return None
             try:
                 if cancel and cancel():
@@ -286,7 +286,7 @@ def handle_slider(page, cfg, log, *, sms_sent, popup_visible,
                 if result == 'cancelled':
                     raise InterruptedError('滑块验证已取消')
                 if result == 'icon':
-                    log('[slider] 站点已切换为图标点选，移交既有验证流程')
+                    log('[slider] 滑块题型已变化，重新判断题型')
                     return None
                 if result == 'closed':
                     log('[slider] 验证框已关闭但未确认通过，结束本轮')
@@ -300,6 +300,8 @@ def handle_slider(page, cfg, log, *, sms_sent, popup_visible,
             if attempt < attempts:
                 if cancel and cancel():
                     raise InterruptedError('滑块验证已取消')
+                if not is_slider(page):
+                    return None
                 refresh(page, log)
         log('[slider] 自动验证未完成，等待用户在内置浏览器拖动滑块')
         page.bring_to_front()

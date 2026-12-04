@@ -9,6 +9,8 @@ import json
 import os
 import threading
 import time
+import traceback
+from urllib.parse import parse_qs, urlencode, urlsplit, urlunsplit
 from datetime import datetime, timedelta
 from contextlib import contextmanager
 
@@ -19,6 +21,33 @@ NETLOG_FILE_LIMIT = 2 * 1024 * 1024
 def _log_text(v):
     """保留抓包记录中的完整文本内容。"""
     return '' if v is None else str(v)
+
+
+def _safe_network_record(record):
+    """授权站和验证码服务只保留诊断元数据，避免抓包持久化登录凭据。"""
+    try:
+        url = urlsplit(str(record.get('url', '')))
+        host = (url.hostname or '').lower()
+    except ValueError:
+        return {k: record[k] for k in ('ts', 'src', 'method', 'status') if k in record}
+    if host != 'remote.chaoxing.com' and not (host == 'cxdmp.com' or host.endswith('.cxdmp.com')):
+        return record
+    safe = {k: record[k] for k in ('ts', 'src', 'method', 'status') if k in record}
+    params = parse_qs(url.query)
+    query = {}
+    if url.path == '/captcha/v1/get/verification/image':
+        kind = params.get('type', [''])[0]
+        if kind in ('slider_v2', 'iconclick', 'textclick_v2'):
+            query['type'] = kind
+    path = url.path
+    if host == 'remote.chaoxing.com':
+        # 短信和成功页把手机号放在路径中。
+        for prefix in ('/vpn/getSmsCode/', '/page/VPNLoginSuccess/'):
+            if path.startswith(prefix):
+                path = prefix + '[redacted]'
+                break
+    safe['url'] = urlunsplit((url.scheme, host, path, urlencode(query), ''))
+    return safe
 
 
 class Worker(threading.Thread):
@@ -52,6 +81,7 @@ class Worker(threading.Thread):
         self.renew_requested = threading.Event()
         self.renew_cancel_requested = threading.Event()
         self._renew_lock = threading.Lock()
+        self._renew_thread = None
         self._renew_request_source = 'manual'
         self._renew_retry_after = 0.0
         self.state['renewing'] = False
@@ -100,10 +130,15 @@ class Worker(threading.Thread):
     def request_renew(self, source='manual'):
         """请求续期；同一时间只保留一个待执行或正在执行的任务。"""
         with self._renew_lock:
-            if self.state['renewing'] or self.renew_requested.is_set():
+            if (self._stop_event.is_set() or self.state['renewing'] or
+                    self.renew_requested.is_set()):
+                return False
+            if source != 'manual' and (time.time() < self._renew_retry_after or
+                                       self._in_renew_quiet_hours()):
                 return False
             self._renew_request_source = source
-            self._renew_retry_after = 0.0
+            if source == 'manual':
+                self._renew_retry_after = 0.0
             self.renew_cancel_requested.clear()
             self.renew_requested.set()
             return True
@@ -202,10 +237,7 @@ class Worker(threading.Thread):
             'vpn_expiries': normalized,
         }
         if self.authorization_save:
-            try:
-                self.authorization_save(authorization)
-            except Exception as exc:
-                self.log(f'[worker] 保存授权到期时间失败: {exc}')
+            self.authorization_save(authorization)
         cfg = self.cfg_get()
         cfg['authorization'] = authorization
         self._authorization_schedule(cfg, now=now)
@@ -214,11 +246,14 @@ class Worker(threading.Thread):
     def _claim_renew(self, cfg):
         """原子领取一个手动/自动续期任务，避免请求与取消之间的竞态。"""
         with self._renew_lock:
-            if self.state['renewing']:
+            if self._stop_event.is_set() or self.state['renewing']:
                 return None
             now = time.time()
             authorization = self._authorization_schedule(cfg, now=now)
             manual_due = self.renew_requested.is_set()
+            if (manual_due and self._renew_request_source != 'manual' and
+                    (now < self._renew_retry_after or self._in_renew_quiet_hours(now))):
+                return None
             next_renew = authorization.get('next_renew_at', 0.0)
             auto_due = bool(cfg.get('auto_renew', False) and next_renew and
                             now >= next_renew and
@@ -558,9 +593,12 @@ class Worker(threading.Thread):
         if policy['trigger_renew'] and \
                 time.time() >= self._renew_trigger_after:
             self._renew_trigger_after = time.time() + 600
-            self.request_renew('recovery')
-            self.log('[worker] 认证被拒 (691), '
-                     '疑似授权到期, 已触发续期流程')
+            if self.request_renew('recovery'):
+                self.log('[worker] 认证被拒 (691), '
+                         '疑似授权到期, 已提交续期请求')
+            else:
+                self.log('[worker] 认证被拒 (691)，本次未提交续期请求 '
+                         '(任务占用、夜间暂停或冷却中)')
         return False
 
     def _reconnect_after_authorization(self, cfg):
@@ -806,6 +844,7 @@ class Worker(threading.Thread):
         self.browser = NativeBrowser(
             self.main_window, self.storage_path, log=self.log,
             visible=self.browser_visible)
+        self.page = None
         self.page = self.browser.start(web_flow.URL)
         self.browser.set_visible(self.browser_visible)
         if not automated:
@@ -826,6 +865,7 @@ class Worker(threading.Thread):
             return
         if not recs:
             return
+        recs = [_safe_network_record(r) for r in recs]
         with self._net_lock:
             self.netlog.extend(recs)
             if len(self.netlog) > NETLOG_MAX_UI:
@@ -855,9 +895,92 @@ class Worker(threading.Thread):
                 self.log(f"[net] {r.get('method')} {r.get('status')} "
                          f'{url}{extra}')
 
+    def _start_renew_task(self, cfg, source):
+        """任务已在主循环互斥领取，终态写完才释放领取标志。"""
+        self._renew_thread = threading.Thread(
+            target=self._execute_renew, args=(cfg, source),
+            name='cxvpn-renew', daemon=True)
+        try:
+            self._renew_thread.start()
+        except RuntimeError:
+            self._renew_retry_after = time.time() + 600
+            self._set_browser_progress(1, '授权任务启动失败', '请稍后重试', 'failed')
+            self.log('[worker] 授权任务启动失败：' + traceback.format_exc())
+            self._finish_renew()
+
+    def _execute_renew(self, cfg, source):
+        from . import web_flow
+        started = time.monotonic()
+        self.log(f'[worker] 执行授权/续期流程 ({source})')
+        try:
+            if self.renew_cancel_requested.is_set() or self._stop_event.is_set():
+                raise web_flow.RenewCancelled()
+            if not (self.page is not None and self.browser and self.browser.alive):
+                raise RuntimeError('内嵌浏览器未能启动')
+            self._set_browser_progress(1, '浏览器已就绪', '准备打开授权页面')
+            result = web_flow.ensure_authorized(
+                self.page, cfg, log=self.log, manual=self.manual,
+                sms_poll=self.sms_poll, sms_show=self.sms_show,
+                progress=self._set_browser_progress,
+                cancel=self.renew_cancel_requested.is_set)
+            ok = result.get('ok') if isinstance(result, dict) else bool(result)
+            if not ok:
+                if self.renew_cancel_requested.is_set():
+                    raise web_flow.RenewCancelled()
+                self._renew_retry_after = time.time() + 600
+                progress = self.state['browser_progress']
+                if progress['status'] == 'running':
+                    self._set_browser_progress(progress['step'], '授权/续期未完成',
+                                               '请检查网页状态后重试', 'failed')
+                self.log('[worker] 授权/续期未完成，自动重试冷却 10 分钟')
+                return
+            expiries = result.get('expiries', {}) if isinstance(result, dict) else {}
+            try:
+                self._save_authorization_result(expiries, source)
+            except Exception as exc:
+                self._renew_retry_after = time.time() + 600
+                self.log(f'[worker] 远端已确认，本地记录保存失败：{type(exc).__name__}')
+                self._set_browser_progress(5, '授权结果保存失败',
+                                           '远端已确认，请检查本地配置存储', 'failed')
+                return
+            # 已成功但服务端到期时间仍在续期窗口内时，避免主循环立即再次提交。
+            self._renew_retry_after = time.time() + 600
+            self.reset_backoff(trigger_check=False, clear_confirmation=False)
+            self._set_browser_progress(5, '授权/续期已完成', '已确认远端授权结果', 'completed')
+            self.log('[worker] 授权/续期完成')
+            if not self._stop_event.is_set():
+                self._reconnect_after_authorization(self.cfg_get())
+        except web_flow.RenewCancelled:
+            self._renew_retry_after = time.time() + 600
+            self._set_browser_progress(self.state['browser_progress']['step'],
+                                       '授权处理已中断', '本次操作已停止', 'cancelled')
+            self.log('[worker] 用户已中断本次授权/续期')
+        except Exception as exc:
+            self._renew_retry_after = time.time() + 600
+            step = self.state['browser_progress']['step']
+            # 只记录栈帧和类型。第三方异常消息可能带请求参数或凭据。
+            frames = ''.join(traceback.format_list(traceback.extract_tb(exc.__traceback__)))
+            self.log(f'[worker] 续期异常：阶段={step} 类型={type(exc).__name__}\n{frames}')
+            self._set_browser_progress(step, '自动化执行异常',
+                                       f'{type(exc).__name__}，请查看运行日志', 'failed')
+        finally:
+            self.log(f'[worker] 授权任务结束，耗时 {time.monotonic()-started:.1f} 秒')
+            if self._stop_event.is_set():
+                self._close_browser()
+            self._finish_renew()
+
+    def _close_browser(self):
+        browser, self.browser = self.browser, None
+        self.page = None
+        if browser:
+            try:
+                browser.destroy()
+            except Exception as exc:
+                self.log(f'[browser] 关闭内嵌浏览器失败：{type(exc).__name__}')
+
     # ---------- 主循环 ----------
     def run(self):
-        from . import vpn_connect, vpn_service, web_flow
+        from . import vpn_connect
         self.state['running'] = True
         self.log('[worker] 后台调度已启动')
         # 首次连接检查推迟 5s: 让资源给 GUI/WebView2 冷启动, 避免开局假死
@@ -884,7 +1007,7 @@ class Worker(threading.Thread):
                     self.log('[worker] 已领取手动打开浏览器请求')
                 if need_renew:
                     self.log(f'[worker] 已领取授权/续期任务 ({renew_source})')
-                if (need_renew or manual_open) and \
+                if (need_renew or (manual_open and not self.state['renewing'])) and \
                         (self.browser is None or not self.browser.alive):
                     try:
                         self._start_browser(automated=need_renew)
@@ -898,70 +1021,8 @@ class Worker(threading.Thread):
                     self._drain_net()
                     # 浮层心跳: 页面脚本或站点 DOM 重建移除浮层时，最迟 1s 自愈。
                     self._push_browser_overlay()
-                # 续期流程
                 if need_renew:
-                    self.log(f'[worker] 执行授权/续期流程 ({renew_source})')
-                    self._set_browser_progress(
-                        1, '浏览器已就绪', '准备打开授权页面')
-                    cancelled = False
-                    ok = False
-                    try:
-                        if self.renew_cancel_requested.is_set():
-                            raise web_flow.RenewCancelled()
-                        if not (self.page is not None and self.browser
-                                and self.browser.alive):
-                            raise RuntimeError('内嵌浏览器未能启动')
-                        result = web_flow.ensure_authorized(
-                            self.page, cfg, log=self.log,
-                            manual=self.manual,
-                            sms_poll=self.sms_poll,
-                            sms_show=self.sms_show,
-                            progress=self._set_browser_progress,
-                            cancel=self.renew_cancel_requested.is_set)
-                        ok = bool(result.get('ok')) \
-                            if isinstance(result, dict) else bool(result)
-                        expiries = result.get('expiries', {}) \
-                            if isinstance(result, dict) else {}
-                    except web_flow.RenewCancelled:
-                        cancelled = True
-                        self._renew_retry_after = time.time() + 600
-                        current = self.state['browser_progress'].get('step', 1)
-                        self._set_browser_progress(
-                            current, '授权处理已中断',
-                            '本次操作已停止，可随时重新发起', 'cancelled')
-                        self.log('[worker] 用户已中断本次授权/续期')
-                    except Exception as e:
-                        self.log(f'[worker] 续期异常: {e}')
-                        current = self.state['browser_progress'].get('step', 1)
-                        self._set_browser_progress(
-                            current, '自动化执行异常', str(e), 'failed')
-                    finally:
-                        self._finish_renew()
-                    if ok:
-                        self._save_authorization_result(
-                            expiries, renew_source)
-                        self._renew_retry_after = 0.0
-                        # 仅解除失败熔断；若已有拨号请求仍在确认期，不得因续期完成
-                        # 清除门控并重复拨号。
-                        self.reset_backoff(
-                            trigger_check=False,
-                            clear_confirmation=False)
-                        self._set_browser_progress(
-                            5, '授权/续期已完成',
-                            '远端列表已同步成功，无需刷新页面',
-                            'completed')
-                        self.log('[worker] 授权/续期完成')
-                        self._reconnect_after_authorization(cfg)
-                    elif not cancelled:
-                        self._renew_retry_after = time.time() + 600
-                        if self.state['browser_progress'].get('status') \
-                                == 'running':
-                            current = self.state['browser_progress'].get(
-                                'step', 1)
-                            self._set_browser_progress(
-                                current, '授权/续期未完成',
-                                '将在 10 分钟后自动重试', 'failed')
-                        self.log('[worker] 授权/续期失败, 10分钟后重试')
+                    self._start_renew_task(cfg, renew_source)
                 # 断线重连 (30s 检查一次; 失败后退避, 防止密码错误时反复撞服务器)
                 # 状态常更新供 UI 展示; 自动拨号/重连受 auto_connect 开关
                 # 控制 (默认关: 本工具是 VPN 管理器, 连接由用户手动发起)
@@ -987,11 +1048,14 @@ class Worker(threading.Thread):
         except Exception as e:
             self.log(f'[worker] 调度线程退出: {e}')
         finally:
-            try:
-                if self.browser:
-                    self.browser.destroy()
-            except Exception:
-                pass
+            self.stop()
+            task = self._renew_thread
+            if task and task.is_alive():
+                task.join(timeout=2)
+            if not (task and task.is_alive()):
+                self._close_browser()
+            else:
+                self.log('[worker] 授权任务正在取消，由任务退出时关闭浏览器')
             try:
                 if self._ras_watcher:
                     self._ras_watcher.close()

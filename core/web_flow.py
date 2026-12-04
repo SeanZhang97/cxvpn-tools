@@ -6,15 +6,14 @@ web_flow.py - 网页流: 登录 -> 验证码 -> 短信码 -> 授权/续期
 不再直接调 checkCode API: API 不触发页面跳转/会话建立, 导致后续步骤
 失败。续期/授权仍优先走同源接口, 接口不可用时回退 DOM 点击。
 """
-import json
 import time
+import traceback
 import urllib.parse
 
 try:
-    from . import captcha_handler, captcha_slider, sms_receiver
+    from . import captcha_handler, sms_receiver
 except ImportError:  # 直接运行旧目录时兼容
     import captcha_handler
-    import captcha_slider
     import sms_receiver
 
 URL = 'https://remote.chaoxing.com/vpn'
@@ -22,6 +21,13 @@ URL = 'https://remote.chaoxing.com/vpn'
 
 class RenewCancelled(Exception):
     """用户主动中断当前授权/续期流程。"""
+
+
+def _require_auth_site(page):
+    location = urllib.parse.urlsplit(page.url or '')
+    if (location.scheme != 'https' or location.hostname != 'remote.chaoxing.com'
+            or location.port not in (None, 443)):
+        raise RuntimeError('当前页面已离开 VPN 授权站点')
 
 
 def _checkpoint(cancel):
@@ -56,29 +62,30 @@ def start_browser(playwright, cfg):
         return playwright.chromium.launch_persistent_context(**common)
 
 
-def _wait_popup(page, timeout=8, cancel=None):
+def _wait_popup(page, timeout=8, cancel=None, completed=None):
     deadline = time.time() + timeout
     while time.time() < deadline:
         _checkpoint(cancel)
-        if page.query_selector('#eject') is not None:
-            return True
+        if completed and completed():
+            return 'ready'
+        if captcha_handler._popup_visible(page):
+            return 'popup'
         _sleep(0.25, cancel)
     return False
 
 
 def _api_post(page, path, body, log=None):
-    """同源接口调用 (页内 fetch, cookie 自动携带), 返回解析后 JSON 或 None
-
-    完整记录地址/参数/返回结果到运行日志 (参数仅业务字段, 无敏感值)。
-    """
+    """同源授权请求，仅记录阶段、状态和耗时。"""
     url = 'https://remote.chaoxing.com' + path
     if log:
-        log(f'[api] POST {url} 参数 {json.dumps(body, ensure_ascii=False)}')
+        log(f'[api] 开始 POST {url}，请求超时 15 秒')
+    started = time.monotonic()
     try:
         res = page.evaluate("""async (a) => {
             try {
+                if (location.origin !== 'https://remote.chaoxing.com') return null;
                 const r = await fetch(a.path, {method: 'POST',
-                    credentials: 'same-origin',
+                    credentials: 'same-origin', redirect: 'error', signal: AbortSignal.timeout(15000),
                     headers: {'Content-Type':
                               'application/x-www-form-urlencoded; charset=UTF-8',
                               'X-Requested-With': 'XMLHttpRequest'},
@@ -88,14 +95,14 @@ def _api_post(page, path, body, log=None):
         }""", {'path': path, 'body': urllib.parse.urlencode(body)})
     except Exception as e:
         if log:
-            log(f'[api] {url} 调用异常: {e}')
+            log(f'[api] {url} 调用异常 {type(e).__name__}，耗时 {time.monotonic()-started:.1f} 秒')
         return None
     if not isinstance(res, dict):
         if log:
-            log(f'[api] {url} 返回非 JSON: {res!r}')
+            log(f'[api] {url} 未取得有效响应，耗时 {time.monotonic()-started:.1f} 秒')
         return None
     if log:
-        log(f'[api] {url} 返回 {json.dumps(res, ensure_ascii=False)}')
+        log(f'[api] {url} 状态 {res.get("code")}，耗时 {time.monotonic()-started:.1f} 秒')
     return res
 
 
@@ -118,13 +125,14 @@ def _response_expiries(response):
 
 def _list_ready(page):
     """VPN 列表弹框/行是否已就绪 (行复选框/行 div/批量按钮/弹框标题)"""
-    return bool(page.evaluate("""() => !!(
-        document.querySelector('input[name="batchVpnId"]') ||
-        document.querySelector('#vpnInfoList .layui-form-item') ||
-        document.querySelector('#batchLoginVpn') ||
-        [...document.querySelectorAll('.layui-layer-title')]
-            .some(t => (t.textContent || '').includes('选择 VPN'))
-    )"""))
+    return page.evaluate("""() => {
+        const visible = el => el.getClientRects().length &&
+            getComputedStyle(el).visibility === 'visible';
+        const rows = document.querySelectorAll(
+            '#vpnInfoList .layui-form-item, #batchLoginVpn, input[name="batchVpnId"]');
+        return [...rows].some(visible) || [...document.querySelectorAll('.layui-layer-title')]
+            .some(el => visible(el) && (el.textContent || '').includes('选择 VPN'));
+    }""") is True
 
 
 def _read_vpn_rows(page):
@@ -276,6 +284,7 @@ def ensure_authorized(page, cfg, log=print, manual=None,
     log('[web] 导航到 remote.chaoxing.com …')
     page.goto(URL, wait_until='domcontentloaded')
     _sleep(2, cancel)
+    _require_auth_site(page)
     log('[web] 页面已加载')
 
     phone = cfg['phone']
@@ -291,10 +300,37 @@ def ensure_authorized(page, cfg, log=print, manual=None,
             page.bring_to_front()
             return False
         phone_inp.fill(phone)
-        log(f'[web] 已填入手机号 {phone}')
+        log('[web] 已填入手机号')
         # 点击前就启动后台捕获: 弹窗/校验期间到达的短信也不会丢
         catcher = sms_receiver.Catcher(settings=cfg.get('sms'), log=log)
         code, src, entered = None, None, False
+
+        def login_advanced():
+            nonlocal code, src, entered
+            entered = _list_ready(page)
+            if not entered and code is None:
+                received = catcher.poll()
+                if received:
+                    code, src = received[0], catcher.source_label
+            return entered or code is not None
+
+        def report_kind(kind):
+            if kind == 'slider_v2':
+                report(3, '正在完成滑块验证', '自动验证失败时可在浏览器中拖动滑块')
+            elif kind == 'iconclick' and captcha_handler.vlm_configured(cfg):
+                report(3, '正在识别图形验证码', 'AI 识别失败时将自动转为人工点击')
+            elif kind == 'iconclick':
+                report(3, '等待人工完成图形验证', '请按图标提示完成验证')
+            elif kind == 'textclick_v2' and captcha_handler.vlm_configured(cfg):
+                report(3, '正在识别汉字验证码', '识别完成后按网页提示顺序点击')
+            elif kind in ('textclick_v2', 'textclick_manual'):
+                report(3, '等待汉字点选', '请在网页中按提示顺序点击汉字')
+            elif kind == 'generic_click':
+                report(3, '正在识别图形验证码', '识别失败后可在网页中手动完成')
+            else:
+                report(3, '等待网页安全验证', '请在网页中完成当前验证')
+            log(f'[web] 已识别验证弹窗，题型={kind}')
+
         try:
             if not catcher.wait_ready(timeout=12):
                 log(f'[sms] {catcher.source_label}初始化超时，后台继续重试；'
@@ -317,58 +353,55 @@ def ensure_authorized(page, cfg, log=print, manual=None,
             popup = False
             for attempt in range(3):
                 _checkpoint(cancel)
-                btn = page.query_selector('text=获取验证码') \
-                    or page.query_selector('button:has-text("登录")')
+                btn = page.query_selector('text=获取验证码')
                 if btn is None:
                     log('[web] 未找到获取验证码按钮, 页面结构可能变化')
                     return False
                 btn.click()
-                popup = bool(_wait_popup(page, timeout=5, cancel=cancel))
+                popup = _wait_popup(page, timeout=5, cancel=cancel,
+                                    completed=lambda: login_advanced() or captcha_handler._sms_sent(page))
                 if popup:
                     break
-                log(f'[web] 第{attempt + 1}次点击后弹窗未出现 '
-                    '(站点JS可能未就绪), 重试点击')
-                _sleep(1, cancel)
-            if popup:
-                slider = captcha_slider.is_slider(page)
-                log('[web] 已提交滑块自动验证任务' if slider else
-                    '[web] 检测到图标点选验证码弹窗 '
-                    '(须先通过图形验证码, 站点才会发送短信)')
-                if slider:
-                    report(3, '正在完成滑块验证', '自动验证失败时可在浏览器中拖动滑块')
-                elif captcha_handler.vlm_configured(cfg):
-                    report(3, '正在识别图形验证码',
-                           'AI 识别失败时将自动转为人工点击')
-                else:
-                    report(3, '等待人工完成图形验证',
-                           '未配置完整 AI 模型，已跳过自动识别')
+                if attempt < 2:
+                    log(f'[web] 第{attempt + 1}次点击后未见弹窗或短信发送信号，等待重试')
+                    _sleep(1, cancel)
+                    if login_advanced() or captcha_handler._sms_sent(page):
+                        popup = 'ready'
+                        break
+                    if captcha_handler._popup_visible(page):
+                        popup = 'popup'
+                        break
+            if popup == 'popup':
                 if not captcha_handler.handle_captcha(
                         page, cfg, log=log, manual_provider=manual,
-                        cancel=cancel):
+                        cancel=cancel, on_kind=report_kind, completed=login_advanced):
                     _checkpoint(cancel)
                     # 误判兜底: 通过后弹窗可能切到短信步骤而仍在,
                     # "弹窗仍在" 不再权威, 以"已收到短信"为通过信号
-                    r = None
                     deadline0 = time.time() + 8
-                    while time.time() < deadline0 and not r:
+                    while time.time() < deadline0:
                         _checkpoint(cancel)
-                        r = catcher.poll()
+                        if login_advanced() or captcha_handler._sms_sent(page):
+                            break
                         _sleep(0.5, cancel)
-                    if r:
-                        code, src = r[0], catcher.source_label
-                        log('[web] 验证码判定未通过但已捕获短信 '
-                            '(站点实际已通过图标验证), 继续')
                     else:
+                        report(3, '网页安全验证未完成', '未确认短信已发送或已登录', 'failed')
                         return False
+            elif not popup:
+                log('[web] 获取验证码后未出现验证弹窗或短信发送信号')
+                report(3, '未能确认短信请求', '请在网页检查当前登录状态', 'failed')
+                return False
             # 等短信码: 自动捕获与手动输入并行, 谁先取到用哪个
-            if sms_show:
-                sms_show(True)
+            if not entered and code is None:
+                report(3, '等待短信验证码', '可在浏览器或短信弹窗中输入')
+                if sms_show:
+                    sms_show(True)
             log('[web] 等待短信验证码… (自动捕获中; 也可直接在浏览器'
                 '页面或弹窗手动输入, 谁先取到用哪个)')
             deadline = time.time() + cfg.get('sms_timeout', 120)
             while time.time() < deadline:
                 _checkpoint(cancel)
-                if _list_ready(page):
+                if entered or _list_ready(page):
                     entered = True
                     log('[web] 检测到已进入续期页 '
                         '(浏览器内手动完成登录), 跳过短信步骤')
@@ -396,7 +429,7 @@ def ensure_authorized(page, cfg, log=print, manual=None,
                     '未手动输入；请检查“自动化配置”中的接收方式，或下次直接在'
                     '浏览器页面/弹窗输入)')
                 return False
-            log(f'[web] 取到短信验证码 ({src}): {code}, 填入页面输入框')
+            log(f'[web] 已取到短信验证码（{src}），准备填入页面')
             # 走页面点击事件 (不直接调 checkCode API): 只有点击登录
             # 才会触发页面跳转和会话建立, 直接调 API 不触发跳转
             code_inp = page.query_selector(
@@ -406,7 +439,8 @@ def ensure_authorized(page, cfg, log=print, manual=None,
                 # 兜底: 取最后一个可见文本输入框 (第一个是手机号)
                 inps = page.query_selector_all(
                     'input[type="text"], input[type="tel"]')
-                code_inp = inps[-1] if inps else None
+                visible = [item for item in inps if item.is_visible()]
+                code_inp = visible[-1] if len(visible) >= 2 else None
                 if code_inp:
                     log('[web] 验证码输入框按 placeholder 未命中, '
                         '按 input 顺序取最后一个')
@@ -414,8 +448,9 @@ def ensure_authorized(page, cfg, log=print, manual=None,
                 log('[web] 未找到验证码输入框, 页面结构可能变化')
                 page.bring_to_front()
                 return False
+            _require_auth_site(page)
             code_inp.fill(code)
-            log(f'[web] 验证码 {code} 已填入输入框')
+            log('[web] 短信验证码已填入输入框')
             _sleep(0.5, cancel)
             login_btn = page.query_selector('button:has-text("登录")') \
                 or page.query_selector('text=登录')
@@ -458,7 +493,7 @@ def ensure_authorized(page, cfg, log=print, manual=None,
         f'续期 {len(renew_ids)}): {names or "无"}')
     report(5, '正在完成授权/续期',
            f'待授权 {len(auth_ids)} 项，待续期 {len(renew_ids)} 项')
-    api_ok = True
+    confirmed_ids = set()
     expiries = {}
     if auth_ids:
         _checkpoint(cancel)
@@ -466,27 +501,39 @@ def ensure_authorized(page, cfg, log=print, manual=None,
                       {'phoneNumber': phone,
                        'vpnIdsSel': ','.join(str(i) for i in auth_ids)},
                       log=log)
-        if r and r.get('code') == 200:
+        if not r or r.get('code') in (None, 0):
+            log('[web] 授权请求结果未确认，停止重复提交')
+            return False
+        if r.get('code') == 200:
+            confirmed_ids.update(map(str, auth_ids))
             expiries.update(_response_expiries(r))
-            log(f'[web] 批量授权 {len(auth_ids)} 行成功: {r.get("msg")}')
+            log(f'[web] 批量授权 {len(auth_ids)} 行成功')
         else:
-            api_ok = False
-            log(f'[web] 批量授权失败: {(r or {}).get("msg")}, 回退页面点击')
+            log(f'[web] 批量授权失败，状态 {r.get("code")}，回退页面点击')
     if renew_ids:
         _checkpoint(cancel)
         r = _api_post(page, '/vpn/batchReLoginVpn/addTime',
                       {'phoneNumber': phone,
                        'vpnIdsSel': ','.join(str(i) for i in renew_ids)},
                       log=log)
-        if r and r.get('code') == 200:
+        if not r or r.get('code') in (None, 0):
+            log('[web] 续期请求结果未确认，停止重复提交')
+            return False
+        if r.get('code') == 200:
+            confirmed_ids.update(map(str, renew_ids))
             expiries.update(_response_expiries(r))
-            log(f'[web] 批量续期 {len(renew_ids)} 行成功: {r.get("msg")}')
+            log(f'[web] 批量续期 {len(renew_ids)} 行成功')
         else:
-            api_ok = False
-            log(f'[web] 批量续期失败: {(r or {}).get("msg")}, 回退页面点击')
-    if api_ok and (auth_ids or renew_ids):
-        updated = _sync_authorization_result(page, auth_ids, renew_ids)
-        log(f'[web] 已将授权结果同步到远端列表 DOM ({updated} 行)，无需刷新')
+            log(f'[web] 批量续期失败，状态 {r.get("code")}，回退页面点击')
+    expected_ids = {str(i) for i in auth_ids + renew_ids}
+    if expected_ids and confirmed_ids == expected_ids:
+        try:
+            updated = _sync_authorization_result(page, auth_ids, renew_ids)
+            log(f'[web] 已将授权结果同步到远端列表 DOM ({updated} 行)，无需刷新')
+        except Exception as exc:
+            # 页面关闭或导航不能撤销已确认的远端结果，仍需保存到期时间。
+            frames = ''.join(traceback.format_list(traceback.extract_tb(exc.__traceback__)))
+            log(f'[web] 远端授权已确认，列表显示同步失败：{type(exc).__name__}\n{frames}')
         return {'ok': True, 'expiries': expiries}
     if not (auth_ids or renew_ids):
         log('[web] 页面无可用 VPN 行, 继续兜底检查')
@@ -499,19 +546,23 @@ def ensure_authorized(page, cfg, log=print, manual=None,
         if sel:
             sel.click()
             _sleep(1, cancel)
-    handled = set()
+    if not expected_ids:
+        vpn_list = _read_vpn_rows(page)
+        expected_ids = {str(row['id']) for row in vpn_list}
+    handled = confirmed_ids.copy()
     clicked = 0
     deadline2 = time.time() + 90
     while time.time() < deadline2 and clicked < 30:
         _checkpoint(cancel)
         r = page.evaluate("""(a) => {
+            if (location.origin !== 'https://remote.chaoxing.com') return null;
             const items = document.querySelectorAll(
                 '#vpnInfoList .layui-form-item');
             for (const item of items) {
                 const inp = item.querySelector(
                     'input[name="batchVpnId"], input[type="hidden"][value]');
                 const id = inp ? (inp.value || '').trim() : '';
-                if (id && a.handled.indexOf(id) >= 0) continue;
+                if (!a.pending.includes(id)) continue;
                 const nameEl = item.querySelector('label:not([id])');
                 const stEl = item.querySelector('label[id^="status"]');
                 const st = stEl ? (stEl.textContent || '').trim() : '';
@@ -530,7 +581,7 @@ def ensure_authorized(page, cfg, log=print, manual=None,
                         clicked: (b.textContent || '').trim()};
             }
             return null;
-        }""", {'handled': list(handled)}) or None
+        }""", {'pending': list(expected_ids - handled)}) or None
         if not r:
             break
         clicked += 1
@@ -542,12 +593,21 @@ def ensure_authorized(page, cfg, log=print, manual=None,
     if not clicked:
         log('[web] 页面兜底未处理任何行 (页面兜底失败)')
         return False
-    _sleep(2, cancel)
-    # 授权/续期成功页在窗口内导航 (VPNLoginSuccess)
+    # 站点成功页只能确认一次提交；多行须逐行看到授权状态变化。
+    pending_auth = {str(row['id']) for row in vpn_list if row['need_auth']}
     for _ in range(10):
         _checkpoint(cancel)
-        if 'VPNLoginSuccess' in (page.url or ''):
+        location = urllib.parse.urlsplit(page.url or '')
+        if (clicked == 1 and handled == expected_ids and
+                location.scheme == 'https' and location.hostname == 'remote.chaoxing.com' and
+                location.path.startswith('/page/VPNLoginSuccess/')):
             log('[web] 已进入授权成功页, 流程完成')
-            return {'ok': True, 'expiries': {}}
+            return {'ok': True, 'expiries': expiries}
+        active = {str(row['id']) for row in _read_vpn_rows(page)
+                  if str(row.get('status') or '').strip().startswith(('已授权', '已激活'))}
+        if expected_ids <= (confirmed_ids | (pending_auth & handled & active)):
+            log('[web] 全部待授权行已确认生效')
+            return {'ok': True, 'expiries': expiries}
         _sleep(1, cancel)
-    return {'ok': True, 'expiries': {}}
+    log('[web] 页面已提交操作，未取得全部行成功的确认')
+    return False

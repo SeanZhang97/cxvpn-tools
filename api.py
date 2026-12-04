@@ -175,7 +175,7 @@ class Api(RoutingTaskApi, AggregateSelectionApi, TwoFactorApi, WebQuickApi):
         self._sms_ui = False          # 是否展示手动短信输入弹窗
         self._sms_ui_id = 0
         self._manual_sms = None       # UI 手动提交的短信验证码
-        self._manual_sms_ev = threading.Event()
+        self._sms_lock = threading.Lock()
         self._desktop = None
         self._pending_notice = None
         self._ui_ready_callback = None
@@ -250,9 +250,9 @@ class Api(RoutingTaskApi, AggregateSelectionApi, TwoFactorApi, WebQuickApi):
     def _save_authorization_state(self, authorization):
         """Worker 回写服务端授权结果；该字段不接受前端旧快照覆盖。"""
         with self._lock:
-            self.cfg['authorization'] = json.loads(
-                json.dumps(authorization))
-            cfgmod.save(self.cfg)
+            committed = {**self.cfg, 'authorization': dict(authorization)}
+            cfgmod.save(committed)
+            self.cfg = committed
 
     def _save_window_placement(self, placement):
         """桌面窗口状态只在退出边界保存，不参与前端配置快照提交。"""
@@ -687,7 +687,6 @@ class Api(RoutingTaskApi, AggregateSelectionApi, TwoFactorApi, WebQuickApi):
 
     def _shutdown_resources(self):
         self._manual_event.set()
-        self._manual_sms_ev.set()
         self._sms_ui = False
         self.routing_telemetry.stop()
         self.routing_activity.stop()
@@ -2156,8 +2155,11 @@ class Api(RoutingTaskApi, AggregateSelectionApi, TwoFactorApi, WebQuickApi):
             self.worker._set_connection_action('failed', source, name, msg)
         if policy and policy['trigger_renew'] and not needs_credentials:
             # 认证被拒可能是授权到期: 触发续期流程 (自动连接关闭时也能自愈)
-            self.worker.request_renew('recovery')
-            self.log('[vpn] 认证被拒 (691), 疑似授权到期, 已触发续期流程')
+            if self.worker.request_renew('recovery'):
+                self.log('[vpn] 认证被拒 (691), 疑似授权到期, 已提交续期请求')
+            else:
+                self.log('[vpn] 认证被拒 (691)，本次未提交续期请求 '
+                         '(任务占用、夜间暂停或冷却中)')
         profiles = self.worker.refresh_connections()
         connected_names = {
             row.get('name') for row in profiles
@@ -2566,11 +2568,11 @@ class Api(RoutingTaskApi, AggregateSelectionApi, TwoFactorApi, WebQuickApi):
     # ---------- 手动短信验证码 (与自动捕获并行, 谁先取到用哪个) ----------
     def sms_show(self, show):
         """worker 调用: 控制手动短信弹窗显隐"""
-        if show:
-            self._sms_ui_id += 1
-            self._sms_ui = True
-        else:
-            self._sms_ui = False
+        with self._sms_lock:
+            self._manual_sms = None
+            if show:
+                self._sms_ui_id += 1
+            self._sms_ui = bool(show)
 
     def get_sms_ui(self):
         """UI 轮询: 返回 {'id': n} 表示应展示弹窗, None 表示应关闭"""
@@ -2585,20 +2587,19 @@ class Api(RoutingTaskApi, AggregateSelectionApi, TwoFactorApi, WebQuickApi):
         code = (code or '').strip()
         if not code:
             return False
-        self._manual_sms = code
-        self._manual_sms_ev.set()
-        self._sms_ui = False
-        self.log(f'[sms] 收到手动输入的验证码: {code}')
+        with self._sms_lock:
+            if not self._sms_ui:
+                return False
+            self._manual_sms = code
+            self._sms_ui = False
+        self.log('[sms] 收到手动输入的验证码')
         return True
 
     def poll_manual_sms(self):
         """worker/web_flow 轮询: 取 UI 手动提交的验证码 (无则 None), 取后即清"""
-        if self._manual_sms_ev.is_set():
-            self._manual_sms_ev.clear()
-            v = self._manual_sms
-            self._manual_sms = None
-            return v
-        return None
+        with self._sms_lock:
+            code, self._manual_sms = self._manual_sms, None
+            return code
 
     # ---------- 模型 ----------
     def test_vlm(self):

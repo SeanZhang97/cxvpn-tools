@@ -30,10 +30,13 @@ import urllib.request
 
 try:
     from . import config as _cfg
-    from . import captcha_slider
+    from . import captcha_slider, captcha_text, captcha_generic, site_verification
 except ImportError:  # 直接运行旧目录时兼容
     import config as _cfg
     import captcha_slider
+    import captcha_text
+    import captcha_generic
+    import site_verification
 
 
 _VLM_TIMEOUT = 35
@@ -910,13 +913,14 @@ class VlmUnavailableError(RuntimeError):
     """视觉模型服务当前不可用，应立即降级到人工点选。"""
 
 
-def _vlm_call(sprite_bytes, cfg, timeout=_VLM_TIMEOUT, log=None, tip_bytes=None):
+def _vlm_call(sprite_bytes, cfg, timeout=_VLM_TIMEOUT, log=None, tip_bytes=None,
+              prompt=None, max_tokens=256):
     if _vlm_circuit_open():
         raise VlmUnavailableError('视觉模型连续失败，已暂时熔断')
     up = _upscale_sprite(sprite_bytes)
     b64 = base64.b64encode(up).decode()
     content = [{'type': 'text',
-                'text': PROMPT if tip_bytes else PROMPT_FALLBACK},
+                'text': prompt or (PROMPT if tip_bytes else PROMPT_FALLBACK)},
                {'type': 'image_url', 'image_url': {
                    'url': f'data:image/jpeg;base64,{b64}'}}]
     if tip_bytes:
@@ -933,7 +937,7 @@ def _vlm_call(sprite_bytes, cfg, timeout=_VLM_TIMEOUT, log=None, tip_bytes=None)
     if 'qwen3' in cfg['model']:
         payload['enable_thinking'] = False
         payload['response_format'] = {'type': 'json_object'}
-        payload['max_completion_tokens'] = 256
+        payload['max_completion_tokens'] = max_tokens
     endpoint = cfg['base'].rstrip('/') + '/chat/completions'
     if log:
         log(f"[vlm] POST {endpoint} model={cfg['model']} "
@@ -1806,19 +1810,19 @@ def hybrid_solve(page, sprite_bytes, tip_icons, cfg, log=print, tries=2):
     return None
 
 
-def _download_url(url):
+def _download_url(url, timeout=15):
     """CDN 资源需 Referer, 否则 403"""
     req = urllib.request.Request(
         url, headers={'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64)',
                       'Referer': 'https://remote.chaoxing.com/'})
     try:
-        with urllib.request.urlopen(req, timeout=15) as r:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
             return r.read()
     except (urllib.error.URLError, TimeoutError, OSError):
         # VPN 工具断开后可能残留不可用的本地系统代理。验证码资源属于
         # 当前已打开的超星站点，代理失败时改走真实路由重试一次。
         opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
-        with opener.open(req, timeout=15) as r:
+        with opener.open(req, timeout=timeout) as r:
             return r.read()
 
 
@@ -1898,6 +1902,8 @@ def _tip_icons_from_geom(geom, log=None):
     映射回原图裁剪 (含 natural 尺寸换算), 再按列投影切 3 个指令图标。
     返回 [png bytes x3] 或 None, 失败时保持旧行为 (顺序源退化)。
     """
+    if not isinstance(geom, dict):
+        return None
     src = str(geom.get('src') or '')
     if not src:
         return None
@@ -2060,6 +2066,7 @@ def _popup_visible(page):
         d = page.eval_on_selector(
             '#eject', "el => { const r = el.getBoundingClientRect();"
                       " return getComputedStyle(el).display !== 'none'"
+                      " && getComputedStyle(el).visibility !== 'hidden'"
                       " && r.width > 1 && r.height > 1; }")
         return bool(d)
     except Exception:
@@ -2071,10 +2078,14 @@ def _sms_sent(page):
     以"获取验证码"按钮进入倒计时/变为重新获取为发送信号 (权威通过信号)"""
     try:
         return bool(page.evaluate(r"""() => {
-            const re = /\d+\s*[sS秒]|重新获取|重新发送|获取中|已发送|发送中/;
+            const countdown = document.querySelector('#vpnSmsCodeBtnText');
+            if (countdown && countdown.getClientRects().length &&
+                /^(?:[1-9]|[1-5]\d|60)\s*秒后可重发$/.test(
+                    (countdown.textContent || '').trim())) return true;
+            const re = /^(?:(?:重新获取|重新发送|获取验证码)?\s*[（(]?\s*\d{1,3}\s*[sS秒]\s*[）)]?\s*(?:后)?\s*(?:重新获取|重新发送|后重试)?|已发送)$/;
             for (const el of document.querySelectorAll('button, a')) {
                 const t = (el.textContent || '').trim();
-                if (t && re.test(t)) return true;
+                if (el.getClientRects().length && re.test(t)) return true;
             }
             return false;
         }"""))
@@ -2089,7 +2100,7 @@ def _wait_result(page, log, tag, cancel=None):
             站点仅在验证通过后发短信。注意: 通过后弹窗可能切到短信
             步骤而仍然存在, 故"弹窗仍在"不再作为失败依据 (旧版在此
             误判: 第一次已实际通过却判失败, 触发无谓刷新重试)。
-    closed= 弹窗关闭但未匹配到倒计时文案 —— 视为通过 (兼容文案差异)
+    closed= 弹窗关闭但未匹配到倒计时文案 —— 交由登录流程核对短信
     open  = 弹窗仍在且无短信迹象 —— 未通过, 点击位置不对
     """
     for _ in range(10):
@@ -2106,8 +2117,7 @@ def _wait_result(page, log, tag, cancel=None):
                     log(f'[captcha] {tag}通过, 站点已发送短信')
                     return 'pass'
                 time.sleep(0.6)
-            log('[captcha] 弹窗已关闭, 未匹配到倒计时文案 '
-                '(按通过处理; 若短信超时本次流程会自动重试)')
+            log('[captcha] 弹窗已关闭，尚未确认短信已发送')
             return 'closed'
         time.sleep(1)
     return 'open'
@@ -2166,20 +2176,54 @@ def vlm_configured(cfg):
 
 
 def handle_captcha(page, cfg, log=print, manual_timeout=300,
-                   manual_provider=None, cancel=None):
-    """处理当前已弹出的验证码, 成功返回 True
-
-    流程: 候选编号双视图一致性识别 -> 端到端 VLM 坐标识别兜底
-    -> 失败刷新重试 -> 人工兜底。
-    manual_provider: callable(sprite_bytes, timeout, tip_bytes) -> [(x,y)*3]
-    或 None, 由工具 GUI 内人工点击提供坐标 (无头浏览器下的唯一人工通道)。
-    """
+                   manual_provider=None, cancel=None, on_kind=None, completed=None):
+    """已知题型使用专用流程，未知点选题截图识别，失败后转原页人工验证。"""
     if captcha_slider.is_slider(page):
+        if on_kind:
+            on_kind('slider_v2')
         slider_result = captcha_slider.handle_slider(
             page, cfg, log, sms_sent=_sms_sent, popup_visible=_popup_visible,
             refresh=_refresh, cancel=cancel, manual_timeout=manual_timeout)
         if slider_result is not None:
             return slider_result
+    kind = site_verification.click_kind(page)
+    if on_kind:
+        on_kind(kind)
+    if kind == 'textclick_v2' and vlm_configured(cfg):
+        result = captcha_text.handle_text(
+            page, cfg, log, cancel=cancel,
+            passed=lambda: _sms_sent(page) or bool(completed and completed()),
+            visible=_popup_visible, call_model=_vlm_call,
+            download=_download_url, click=_click_sprite, refresh=_refresh)
+        if result is not None:
+            return result
+        if on_kind:
+            on_kind('textclick_manual')
+    if kind == 'iconclick':
+        result = _handle_icons(page, cfg, log, manual_timeout, manual_provider, cancel)
+        if result is not None:
+            return result
+        kind = site_verification.click_kind(page)
+        if kind == 'iconclick':
+            kind = 'unknown'
+        if on_kind:
+            on_kind(kind)
+    if kind == 'unknown' and vlm_configured(cfg):
+        if on_kind:
+            on_kind('generic_click')
+        result = captcha_generic.handle_generic(
+            page, cfg, log, cancel=cancel, call_model=_vlm_call,
+            passed=lambda: _sms_sent(page) or bool(completed and completed()))
+        if result is not None:
+            return result
+        if on_kind:
+            on_kind('unknown')
+    return site_verification.wait_on_site(
+        page, kind, log, manual_timeout, cancel,
+        lambda: _sms_sent(page) or bool(completed and completed()), _popup_visible)
+
+
+def _handle_icons(page, cfg, log, manual_timeout, manual_provider, cancel):
     vlm_cfg = cfg.get('vlm') if vlm_configured(cfg) else None
     max_attempts = cfg.get('captcha_max_attempts', 10)
     ai_unavailable = False
@@ -2187,6 +2231,8 @@ def handle_captcha(page, cfg, log=print, manual_timeout=300,
         for attempt in range(1, max_attempts + 1):
             if cancel and cancel():
                 return False
+            if site_verification.click_kind(page) != 'iconclick':
+                return None
             # 连败后弹窗可能处于「失败过多」态: 先复位再取图,
             # 避免解旧图浪费尝试次数
             _click_retry_if_blocked(page, log)
@@ -2223,6 +2269,8 @@ def handle_captcha(page, cfg, log=print, manual_timeout=300,
                 break
             if cancel and cancel():
                 return False
+            if site_verification.click_kind(page) != 'iconclick':
+                return None
             if clicks:
                 log(f'[captcha] 第{attempt}次 识别结果, 点击坐标: {clicks}')
                 try:
@@ -2233,15 +2281,20 @@ def handle_captcha(page, cfg, log=print, manual_timeout=300,
                         log('[captcha] 弹窗已过期关闭, 本次验证无效')
                         return False
                     log('[captcha] 点击失败, 刷新重试')
+                    if site_verification.click_kind(page) != 'iconclick':
+                        return None
                     _refresh(page, log)
                     continue
                 time.sleep(1.0)
-                if _wait_result(page, log, 'AI 识别', cancel) in ('pass', 'closed'):
-                    return True
+                result = _wait_result(page, log, 'AI 识别', cancel)
+                if result != 'open':
+                    return result == 'pass'
                 log('[captcha] 图标点选未通过: 弹窗仍在 (点击位置不对), '
                     '刷新重试')
             else:
                 log(f'[captcha] 第{attempt}次 AI 识别无结果')
+            if site_verification.click_kind(page) != 'iconclick':
+                return None
             _refresh(page, log)
     else:
         log('[captcha] 未配置完整 AI 模型，跳过自动识别并直接转人工')
@@ -2252,6 +2305,8 @@ def handle_captcha(page, cfg, log=print, manual_timeout=300,
         while time.time() < deadline:
             if cancel and cancel():
                 return False
+            if site_verification.click_kind(page) != 'iconclick':
+                return None
             _click_retry_if_blocked(page, log)
             sprite = get_sprite_bytes(page)
             tip_icons = get_tip_icons(page, log=log)
@@ -2262,6 +2317,8 @@ def handle_captcha(page, cfg, log=print, manual_timeout=300,
                 return False
             if not clicks:
                 return False
+            if site_verification.click_kind(page) != 'iconclick':
+                return None
             try:
                 for i, (x, y) in enumerate(clicks, 1):
                     _click_sprite(page, x, y, i)
@@ -2270,27 +2327,21 @@ def handle_captcha(page, cfg, log=print, manual_timeout=300,
                     log('[captcha] 弹窗已过期关闭, 本次验证无效')
                     return False
                 log('[captcha] 点击失败, 重试')
+                if site_verification.click_kind(page) != 'iconclick':
+                    return None
                 _refresh(page, log)
                 continue
             time.sleep(1.0)
-            if _wait_result(page, log, '人工点击', cancel) in ('pass', 'closed'):
-                return True
+            result = _wait_result(page, log, '人工点击', cancel)
+            if result != 'open':
+                return result == 'pass'
             log('[captcha] 图标点选未通过: 弹窗仍在 (点击位置不对), 重试')
+            if site_verification.click_kind(page) != 'iconclick':
+                return None
             _refresh(page, log)
         return False
     # 无 provider (有头调试模式): 提示音等待用户在浏览器点击
     log('[captcha] 需要人工点击验证码 (完成后自动继续)')
-    try:
-        page.bring_to_front()
-    except Exception:
-        pass
-    _beep()
-    deadline = time.time() + manual_timeout
-    while time.time() < deadline:
-        if cancel and cancel():
-            return False
-        if not _popup_visible(page):
-            log('[captcha] 人工完成')
-            return True
-        time.sleep(1)
-    return False
+    return site_verification.wait_on_site(
+        page, 'iconclick', log, manual_timeout, cancel, lambda: _sms_sent(page),
+        _popup_visible)

@@ -742,6 +742,16 @@ class PageShim:
     def read_image_bytes(self, url, timeout=5):
         return self.b.read_image_bytes(url, timeout=timeout)
 
+    def capture_region(self, clip, timeout=5):
+        """截取验证码弹窗的页面区域，返回 PNG 字节。"""
+        result = self.b.call_devtools('Page.captureScreenshot', {
+            'format': 'png', 'fromSurface': True,
+            'clip': {**clip, 'scale': 1}}, timeout=timeout)
+        data = result.get('data')
+        if not isinstance(data, str):
+            raise RuntimeError('验证码截图未返回图片')
+        return base64.b64decode(data, validate=True)
+
 
 def _show_form_without_activation(form):
     """以 SW_SHOWNA 显示宿主，避免后台授权抢走前台输入焦点。"""

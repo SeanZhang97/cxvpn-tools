@@ -28,6 +28,7 @@
 |---|---|---|
 | 短信验证码捕获 | wpndatabase.db, Phone Link, iPhone 快捷指令, IMAP, 邮箱授权码, toast XML, FILETIME | common/Windows短信验证码捕获.md |
 | 超星图标点选验证码 | sprite, iconclick, VLM, 点选坐标, Referer | common/超星图标点选验证码识别.md |
+| 授权页点选识别与接续 | textclick_v2、汉字点选、通用点选、视觉模型、未知题型、短信接续、core/captcha_text.py、core/captcha_generic.py、core/site_verification.py | common/授权页人工验证.md |
 | 超星滑块验证码 | slider_v2, handle_slider, solve_offset, drag_slider, bring_to_front, Input.dispatchMouseEvent, 题型切换, 冷隐藏, _ensure_page_visible, SW_SHOWNA, core/captcha_slider.py, core/browser_win.py | common/超星滑块验证码.md |
 | Windows VPN 凭据 | RasDialW, RasSetCredentials, RasSetEapUserData, RASEAPF_NonInteractive, EAP-MSCHAPv2, rasdial, 691, 703, Get-VpnConnection, 事件日志 | common/Windows-VPN凭据与RAS-API.md |
 | 打包与分发 | 打包, 分发, 内容缓存, build_release.py, build_nuitka_cache.py, core/app_update.py, installer/, Inno Setup, 轻量安装包, 共享依赖, WebView2, 升级守护, 签名校验, 离线依赖 | common/打包与分发.md |

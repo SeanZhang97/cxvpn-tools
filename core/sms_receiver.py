@@ -225,7 +225,7 @@ class Catcher:
         self._seen.add(identity)
         if code:
             if self._log:
-                self._log(f'[sms] 已通过{self.source_label}捕获验证码 {code}，'
+                self._log(f'[sms] 已通过{self.source_label}捕获验证码，'
                           '待流程取用')
             self._q.put((code, body))
 
@@ -251,9 +251,10 @@ class Catcher:
 
     def _scan_email(self, client, initial=False):
         status, data = client.uid('search', None, 'ALL')
-        if status != 'OK' or not data:
-            return
-        uids = [int(item) for item in data[0].split() if item.isdigit()]
+        if status != 'OK':
+            raise imaplib.IMAP4.error('邮箱搜索失败，未推进验证码监听游标')
+        uids = sorted(int(item) for item in (data[0] or b'').split()
+                      if item.isdigit()) if data else []
         if initial and not self._initial_timed_out:
             # 已在触发短信前完成连接：现有邮件全部作为基线，避免误取旧验证码。
             self._last_email_uid = max(uids, default=0)
@@ -267,11 +268,11 @@ class Catcher:
                 continue
             status, rows = client.uid('fetch', str(uid), '(BODY.PEEK[])')
             if status != 'OK' or not rows:
-                continue
+                raise imaplib.IMAP4.error('邮件读取失败，保留游标等待重试')
             raw = next((row[1] for row in rows
                         if isinstance(row, tuple) and isinstance(row[1], bytes)), None)
             if raw is None:
-                continue
+                raise imaplib.IMAP4.error('邮件正文缺失，保留游标等待重试')
             message = email.message_from_bytes(raw, policy=policy.default)
             try:
                 sent = parsedate_to_datetime(message.get('Date', '')).timestamp()
