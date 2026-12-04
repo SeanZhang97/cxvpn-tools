@@ -58,21 +58,26 @@ $roots = @($targets | ForEach-Object {{
 }} | Sort-Object -Unique)
 if ($targets.Count -gt 0) {{
   # 先请求优雅退出：运行实例会自行清理托盘图标再退出，避免强杀留下残影。
-  $shutdown = $null
-  try {{
-    $shutdown = [System.Threading.EventWaitHandle]::OpenExisting('{GRACEFUL_SHUTDOWN_EVENT}')
-  }} catch {{}}
-  if ($shutdown) {{
-    try {{ [void]$shutdown.Set() }} catch {{}}
-    [Console]::Out.WriteLine('CXVPN_GRACEFUL_SIGNAL=1')
-    $graceful = [DateTime]::UtcNow.AddSeconds({GRACEFUL_EXIT_WAIT_SECONDS})
-    do {{
-      $left = @(Get-Process -ErrorAction SilentlyContinue |
-        Where-Object {{ $names -contains $_.ProcessName }})
-      if ($left.Count -eq 0) {{ break }}
-      Start-Sleep -Milliseconds 200
-    }} while ([DateTime]::UtcNow -lt $graceful)
-  }}
+  # 冷启动时进程可能先于托盘关闭事件出现；注册等待与退出共用原有期限。
+  $graceful = [DateTime]::UtcNow.AddSeconds({GRACEFUL_EXIT_WAIT_SECONDS})
+  $signalled = $false
+  do {{
+    $left = @(Get-Process -ErrorAction SilentlyContinue |
+      Where-Object {{ $names -contains $_.ProcessName }})
+    if ($left.Count -eq 0) {{ break }}
+    if (-not $signalled) {{
+      $shutdown = $null
+      try {{
+        $shutdown = [System.Threading.EventWaitHandle]::OpenExisting('{GRACEFUL_SHUTDOWN_EVENT}')
+        [void]$shutdown.Set()
+        $signalled = $true
+        [Console]::Out.WriteLine('CXVPN_GRACEFUL_SIGNAL=1')
+      }} catch {{}} finally {{
+        if ($shutdown) {{ $shutdown.Dispose() }}
+      }}
+    }}
+    Start-Sleep -Milliseconds 200
+  }} while ([DateTime]::UtcNow -lt $graceful)
 }}
 if (@(Get-Process -ErrorAction SilentlyContinue |
     Where-Object {{ $names -contains $_.ProcessName }}).Count -gt 0) {{
