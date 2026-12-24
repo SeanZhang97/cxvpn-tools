@@ -30,12 +30,14 @@ import urllib.request
 
 try:
     from . import config as _cfg
-    from . import captcha_slider, captcha_text, captcha_generic, site_verification
+    from . import (captcha_slider, captcha_text, captcha_generic, captcha_rotate,
+                   site_verification)
 except ImportError:  # 直接运行旧目录时兼容
     import config as _cfg
     import captcha_slider
     import captcha_text
     import captcha_generic
+    import captcha_rotate
     import site_verification
 
 
@@ -2178,12 +2180,24 @@ def vlm_configured(cfg):
 def handle_captcha(page, cfg, log=print, manual_timeout=300,
                    manual_provider=None, cancel=None, on_kind=None, completed=None):
     """已知题型使用专用流程，未知点选题截图识别，失败后转原页人工验证。"""
+    def passed(current_page=page):
+        return _sms_sent(current_page) or bool(completed and completed())
+
+    if captcha_rotate.is_rotate(page):
+        if on_kind:
+            on_kind('slide_rotate_v2')
+        rotate_result = captcha_rotate.handle_rotate(
+            page, cfg, log, sms_sent=passed, popup_visible=_popup_visible,
+            refresh=_refresh, cancel=cancel, manual_timeout=manual_timeout,
+            on_kind=on_kind)
+        if rotate_result is not None:
+            return rotate_result
     if captcha_slider.is_slider(page):
         if on_kind:
             on_kind('slider_v2')
         slider_result = captcha_slider.handle_slider(
-            page, cfg, log, sms_sent=_sms_sent, popup_visible=_popup_visible,
-            refresh=_refresh, cancel=cancel, manual_timeout=manual_timeout)
+            page, cfg, log, sms_sent=passed, popup_visible=_popup_visible,
+            refresh=_refresh, cancel=cancel, manual_timeout=manual_timeout, on_kind=on_kind)
         if slider_result is not None:
             return slider_result
     kind = site_verification.click_kind(page)
@@ -2191,8 +2205,7 @@ def handle_captcha(page, cfg, log=print, manual_timeout=300,
         on_kind(kind)
     if kind == 'textclick_v2' and vlm_configured(cfg):
         result = captcha_text.handle_text(
-            page, cfg, log, cancel=cancel,
-            passed=lambda: _sms_sent(page) or bool(completed and completed()),
+            page, cfg, log, cancel=cancel, passed=passed,
             visible=_popup_visible, call_model=_vlm_call,
             download=_download_url, click=_click_sprite, refresh=_refresh)
         if result is not None:
@@ -2212,15 +2225,13 @@ def handle_captcha(page, cfg, log=print, manual_timeout=300,
         if on_kind:
             on_kind('generic_click')
         result = captcha_generic.handle_generic(
-            page, cfg, log, cancel=cancel, call_model=_vlm_call,
-            passed=lambda: _sms_sent(page) or bool(completed and completed()))
+            page, cfg, log, cancel=cancel, call_model=_vlm_call, passed=passed)
         if result is not None:
             return result
         if on_kind:
             on_kind('unknown')
     return site_verification.wait_on_site(
-        page, kind, log, manual_timeout, cancel,
-        lambda: _sms_sent(page) or bool(completed and completed()), _popup_visible)
+        page, kind, log, manual_timeout, cancel, passed, _popup_visible)
 
 
 def _handle_icons(page, cfg, log, manual_timeout, manual_provider, cancel):

@@ -20,16 +20,24 @@ READ_SLIDER_JS = r"""() => {
       s.visibility !== 'hidden' && !!e.getClientRects().length;
   };
   const root = document.querySelector('#eject');
-  const knob = root?.querySelector('.cx_rightBtn');
-  const piece = root?.querySelector('.cx_imgBtn img');
-  const bg = root?.querySelector('#cx_imgBg');
-  if (![root, knob, bg].every(visible) || !piece) return null;
+  if (!visible(root)) return null;
+  // 旋转滑块复用同一组按钮和背景容器，交给专用流程处理。
+  if (root.querySelector('img.cx_slide_rotate_piece')) return null;
+  const knob = root.querySelector('.cx_rightBtn');
+  const piece = root.querySelector('.cx_imgBtn img');
+  const bg = root.querySelector('#cx_imgBg');
+  // 有些题面只保留滑块提示和控件，没有可独立读取的拼图图片。
+  if (!visible(knob) || !visible(bg)) {
+    const hint = (root.innerText || '').replace(/\s+/g, '');
+    return /拖动滑块(?:填充|完成)拼图/.test(hint) ? {ready: false} : null;
+  }
+  if (!piece) return {ready: false};
   const k = knob.getBoundingClientRect(), p = piece.getBoundingClientRect();
   const b = bg.getBoundingClientRect();
   const match = getComputedStyle(bg).backgroundImage.match(/url\(["']?(.*?)["']?\)/);
   return {background: match ? new URL(match[1], location.href).href : '',
     piece: piece.currentSrc || piece.src,
-    ready: piece.complete && piece.naturalWidth > 0 && p.width > 1,
+    ready: !!match && piece.complete && piece.naturalWidth > 0 && p.width > 1,
     width: b.width, height: b.height, pieceWidth: p.width,
     pieceLeft: p.left - b.left, naturalWidth: piece.naturalWidth,
     knob: {x:k.left,y:k.top,w:k.width,h:k.height}};
@@ -137,13 +145,16 @@ def _check_image_data(data):
 
 def download_image(url, log, timeout=10, page=None):
     parsed = urllib.parse.urlsplit(url)
+    rotate_path = re.fullmatch(
+        r'/slide_rotate_v2_\d+/(?:border|template)/[A-Za-z0-9]+\.(?:jpg|png)',
+        parsed.path)
     if (parsed.scheme != 'https' or parsed.username or parsed.password or
             parsed.hostname not in ('captcha-b.cxdmp.com', 'captcha-b.chaoxing.com') or
-            not parsed.path.startswith(('/slide/big/', '/slide/small/'))):
+            not (rotate_path or parsed.path.startswith(('/slide/big/', '/slide/small/')))):
         raise ValueError('滑块图像来源不受支持')
     started = time.monotonic()
     deadline = started + timeout
-    label = '背景' if '/big/' in parsed.path else '拼图'
+    label = '拼图' if ('/small/' in parsed.path or '/template/' in parsed.path) else '背景'
     log(f'[slider] 开始下载{label}，来源={parsed.hostname}，总期限={timeout}s')
 
     reader = getattr(page, 'read_image_bytes', None) if page is not None else None
@@ -212,16 +223,17 @@ def _pause(seconds, cancel):
 
 
 def wait_result(page, sms_sent, popup_visible, timeout, cancel):
-    """关闭/过期不等于通过；短信按钮进入倒计时才继续后续登录。"""
+    """短信发送、本轮短信或登录状态确认后才继续，关闭/过期不等于通过。"""
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
         if cancel and cancel():
             return 'cancelled'
         if sms_sent(page):
             return 'pass'
-        if is_icon(page) or (popup_visible(page) and not is_slider(page)):
+        visible = popup_visible(page)
+        if visible and (is_icon(page) or not is_slider(page)):
             return 'icon'
-        if not popup_visible(page):
+        if not visible:
             # SDK 先收起验证框，成功回调/短信请求可能稍晚完成。
             for _ in range(15):
                 if cancel and cancel():
@@ -235,7 +247,7 @@ def wait_result(page, sms_sent, popup_visible, timeout, cancel):
 
 
 def handle_slider(page, cfg, log, *, sms_sent, popup_visible,
-                  refresh, cancel=None, manual_timeout=300):
+                  refresh, cancel=None, manual_timeout=300, on_kind=None):
     """True/False 为终态；站点换成点选题时返回 None，交还既有点选流程。"""
     started = time.monotonic()
     attempts = max(1, min(10, int(cfg.get('captcha_max_attempts', 10))))
@@ -259,10 +271,18 @@ def handle_slider(page, cfg, log, *, sms_sent, popup_visible,
                 ready_deadline = min(started + 90, time.monotonic() + 5)
                 while ((not snapshot or not snapshot.get('ready')) and
                        time.monotonic() < ready_deadline):
+                    if sms_sent(page):
+                        log('[slider] 等待拼图期间已确认短信或登录状态')
+                        return True
                     _pause(0.2, cancel)
                     snapshot = read_slider(page)
-                if not snapshot or not snapshot.get('ready'):
-                    raise ValueError('滑块图片尚未加载完成')
+                if not snapshot:
+                    log('[slider] 等待拼图期间滑块已消失，复核弹窗状态')
+                    return None if popup_visible(page) else bool(sms_sent(page))
+                if not snapshot.get('ready'):
+                    # 反复刷新会打断用户正在进行的验证，保留当前题面。
+                    log(f'[slider] 未读到可用拼图，停止刷新，耗时={time.monotonic() - started:.1f}s')
+                    break
                 background = download_image(snapshot['background'], log, page=page)
                 if cancel and cancel():
                     raise InterruptedError('滑块验证已取消')
@@ -303,10 +323,21 @@ def handle_slider(page, cfg, log, *, sms_sent, popup_visible,
                 if not is_slider(page):
                     return None
                 refresh(page, log)
-        log('[slider] 自动验证未完成，等待用户在内置浏览器拖动滑块')
+        if cancel and cancel():
+            raise InterruptedError('滑块验证已取消')
+        if sms_sent(page):
+            log('[slider] 转人工前已确认短信或登录状态')
+            return True
+        if not popup_visible(page):
+            log('[slider] 转人工前弹窗已关闭，等待登录流程复核')
+            return False
+        if on_kind:
+            on_kind('slider_manual')
+        log(f'[slider] 等待用户在内置浏览器拖动滑块，上限={manual_timeout}秒')
         page.bring_to_front()
         result = wait_result(page, sms_sent, popup_visible, manual_timeout, cancel)
-        log(f'[slider] 人工等待结束，结果={result}')
+        reason = '等待超时' if result == 'open' else result
+        log(f'[slider] 人工等待结束，结果={reason}，总耗时={time.monotonic() - started:.1f}s')
         if result == 'icon':
             return None
         return result == 'pass'

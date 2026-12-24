@@ -739,6 +739,9 @@ class PageShim:
     def drag_slider(self, snapshot, offset, cancel=None):
         return self.b.drag_slider(snapshot, offset, cancel=cancel)
 
+    def drag_rotate(self, snapshot, solver, cancel=None):
+        return self.b.drag_rotate(snapshot, solver, cancel=cancel)
+
     def read_image_bytes(self, url, timeout=5):
         return self.b.read_image_bytes(url, timeout=timeout)
 
@@ -945,6 +948,105 @@ class NativeBrowser:
                     mouse('mouseReleased', start_x, start_y, 0)
                 except Exception as exc:
                     self.log(f'[slider] 输入清理失败: {type(exc).__name__}')
+            self._input_lock.release()
+
+    def drag_rotate(self, snapshot, solver, cancel=None):
+        """旋转滑块：按下后先探测旋转系数，再按匹配位移拖动并释放。"""
+        from .captcha_rotate import MAX_KN, parse_transform, read_rotate, same_challenge
+        if not self._input_lock.acquire(blocking=False):
+            raise RuntimeError('浏览器输入任务正在执行')
+        started = time.monotonic()
+        deadline = started + 8
+        pressed = False
+        released = False
+        start_x = start_y = 0
+
+        def checkpoint():
+            if cancel and cancel():
+                raise InterruptedError('旋转滑块拖动已取消')
+            if time.monotonic() >= deadline:
+                raise TimeoutError('旋转滑块拖动超时 (8s)')
+
+        def mouse(kind, x, y, buttons=1):
+            self.call_devtools('Input.dispatchMouseEvent', {
+                'type': kind, 'x': x, 'y': y,
+                'button': 'none' if kind == 'mouseMoved' and not buttons else 'left',
+                'buttons': buttons, 'clickCount': 1,
+            }, timeout=max(0.05, min(2, deadline - time.monotonic())))
+
+        def current():
+            state = read_rotate(self.page)
+            if not same_challenge(snapshot, state):
+                raise RuntimeError('拖动期间验证码已换题')
+            return state
+
+        try:
+            checkpoint()
+            self._ensure_page_visible(
+                timeout=max(0.05, min(2, deadline - time.monotonic())),
+                cancel=cancel)
+            checkpoint()
+            state = current()
+            travel = state.get('travel') or 0
+            if travel < 100 or abs(state['knobLeft']) > 2:
+                raise RuntimeError('滑块不在起点或行程无效，未提交拖动')
+            knob = state['knob']
+            start_x, start_y = knob['x'] + knob['w'] / 2, knob['y'] + knob['h'] / 2
+            self.log('[rotate] 拖动任务已领取，开始 WebView2 输入，超时=8s')
+            checkpoint()
+            mouse('mouseMoved', start_x, start_y, 0)
+            time.sleep(0.1)
+            checkpoint()
+            pressed = True
+            mouse('mousePressed', start_x, start_y)
+            probe = min(40, travel / 4)
+            for step in range(1, 5):
+                checkpoint()
+                mouse('mouseMoved', start_x + probe * step / 4, start_y)
+                time.sleep(0.025)
+            state = current()
+            translate, angle = parse_transform(state['transform'])
+            if translate <= 0 or abs(state['knobLeft'] - probe) > 2:
+                raise RuntimeError('未能通过探测位移读取旋转系数')
+            k = angle / translate
+            solution = solver.solve(k)
+            target = solution['kn'] * travel / MAX_KN
+            self.log(f'[rotate] 旋转系数={k:.4f}（探测位移={translate:.2f}，'
+                     f'角度={angle:.2f}），匹配位移={solution["kn"]:.2f}/{MAX_KN:.2f}，'
+                     f'角度={solution["angle"]:.1f}，重合度={solution["score"]:.2f}，'
+                     f'差距={solution["margin"]:.2f}')
+            distance = target - probe
+            for step in range(1, 21):
+                checkpoint()
+                fraction = step / 20
+                mouse('mouseMoved', start_x + probe + distance * fraction * fraction * (3 - 2 * fraction), start_y)
+                time.sleep(0.025)
+            state = current()
+            correction = target - state['knobLeft']
+            if abs(correction) > 12:
+                raise RuntimeError('滑块没有按预期移动')
+            for step in range(1, 4):
+                checkpoint()
+                mouse('mouseMoved', start_x + target + correction * step / 3, start_y)
+                time.sleep(0.025)
+            state = current()
+            checkpoint()
+            translate, _ = parse_transform(state['transform'])
+            if abs(state['knobLeft'] - target) > 2 or abs(translate - solution['kn']) > 1:
+                raise RuntimeError('滑块位置核对失败，未提交校验')
+            mouse('mouseReleased', start_x + target + correction, start_y, 0)
+            released = True
+            self.log(f'[rotate] 拖动已提交，等待站点校验，耗时='
+                     f'{time.monotonic() - started:.2f}s')
+            return True
+        finally:
+            if pressed and not released:
+                try:
+                    deadline = time.monotonic() + 2
+                    mouse('mouseMoved', start_x, start_y)
+                    mouse('mouseReleased', start_x, start_y, 0)
+                except Exception as exc:
+                    self.log(f'[rotate] 输入清理失败: {type(exc).__name__}')
             self._input_lock.release()
 
     # ---------- UI 线程调度 ----------

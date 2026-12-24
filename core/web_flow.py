@@ -314,9 +314,19 @@ def ensure_authorized(page, cfg, log=print, manual=None,
                     code, src = received[0], catcher.source_label
             return entered or code is not None
 
+        current_kind = None
+
         def report_kind(kind):
+            nonlocal current_kind
+            current_kind = kind
             if kind == 'slider_v2':
                 report(3, '正在完成滑块验证', '自动验证失败时可在浏览器中拖动滑块')
+            elif kind == 'slide_rotate_v2':
+                report(3, '正在完成旋转滑块验证', '自动验证失败时可在浏览器中拖动滑块')
+            elif kind == 'slider_manual':
+                report(3, '等待手动完成滑块验证', '请在网页中向右拖动滑块，完成后自动继续')
+            elif kind == 'rotate_manual':
+                report(3, '等待手动完成旋转滑块验证', '请在网页中拖动滑块，使图形对准阴影后自动继续')
             elif kind == 'iconclick' and captcha_handler.vlm_configured(cfg):
                 report(3, '正在识别图形验证码', 'AI 识别失败时将自动转为人工点击')
             elif kind == 'iconclick':
@@ -385,7 +395,10 @@ def ensure_authorized(page, cfg, log=print, manual=None,
                             break
                         _sleep(0.5, cancel)
                     else:
-                        report(3, '网页安全验证未完成', '未确认短信已发送或已登录', 'failed')
+                        if current_kind in ('slider_manual', 'rotate_manual'):
+                            report(3, '滑块验证未完成', '请重新执行自动化，并按提示拖动滑块', 'failed')
+                        else:
+                            report(3, '网页安全验证未完成', '未确认短信已发送或已登录', 'failed')
                         return False
             elif not popup:
                 log('[web] 获取验证码后未出现验证弹窗或短信发送信号')
